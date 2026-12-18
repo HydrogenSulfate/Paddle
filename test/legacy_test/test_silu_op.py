@@ -22,6 +22,7 @@ import paddle
 import paddle.base.dygraph as dg
 import paddle.nn.functional as F
 from paddle import base, nn
+from paddle.framework import core
 
 
 def silu(x):
@@ -379,6 +380,122 @@ class TestSiluAPI(unittest.TestCase):
         for place in self.place:
             run(place, True)
             run(place, False)
+
+
+class TestSiluGradDecomp(unittest.TestCase):
+    def setUp(self):
+        self._was_dynamic = paddle.in_dynamic_mode()
+        self._orig_prim_eager = core._is_eager_prim_enabled()
+        self._orig_prim_fwd = core._is_fwd_prim_enabled()
+        self._orig_prim_bwd = core._is_bwd_prim_enabled()
+        paddle.disable_static()
+        core.set_prim_eager_enabled(False)
+        core._set_prim_all_enabled(False)
+
+    def tearDown(self):
+        core.set_prim_eager_enabled(self._orig_prim_eager)
+        core._set_prim_forward_enabled(self._orig_prim_fwd)
+        core._set_prim_backward_enabled(self._orig_prim_bwd)
+        if not self._was_dynamic:
+            paddle.enable_static()
+
+    def _is_gpu(self):
+        return paddle.is_compiled_with_cuda() and paddle.get_device().startswith(
+            "gpu"
+        )
+
+    def _pir_backends(self):
+        backends = [None]
+        if paddle.is_compiled_with_cinn() and self._is_gpu():
+            backends.append("CINN")
+        return backends
+
+    def test_2nd_order_no_cancellation_pir_and_eager_prim(self):
+        def fn(x):
+            y = paddle.nn.functional.silu(x)
+            dy = paddle.grad(y.sum(), x, create_graph=True)[0]
+            return dy.sum()
+
+        for x_np in [
+            np.linspace(127.0, 128.0, 2000, dtype=np.float32),
+            np.linspace(-128.0, -127.0, 500, dtype=np.float32),
+        ]:
+            core.set_prim_eager_enabled(False)
+            core._set_prim_all_enabled(True)
+            for backend in self._pir_backends():
+                sfn = paddle.jit.to_static(
+                    fn, backend=backend, full_graph=True
+                )
+                x_s = paddle.to_tensor(x_np, stop_gradient=False)
+                sfn(x_s).backward()
+                g_s = x_s.grad.numpy()
+                self.assertFalse(np.isnan(g_s).any())
+                np.testing.assert_allclose(g_s, np.zeros_like(x_np), atol=1e-6)
+
+            core.set_prim_eager_enabled(True)
+            core._set_prim_all_enabled(True)
+            x_p = paddle.to_tensor(x_np, stop_gradient=False)
+            fn(x_p).backward()
+            g_p = x_p.grad.numpy()
+            self.assertFalse(np.isnan(g_p).any())
+            np.testing.assert_allclose(g_p, np.zeros_like(x_np), atol=1e-6)
+
+        # Negative threshold x = -88 (sign & magnitude match eager native)
+        x_neg = np.array([-128.0, -100.0, -89.0, -88.0, -10.0], dtype=np.float32)
+        core.set_prim_eager_enabled(False)
+        core._set_prim_all_enabled(False)
+        x_ref = paddle.to_tensor(x_neg, stop_gradient=False)
+        fn(x_ref).backward()
+        core.set_prim_eager_enabled(True)
+        core._set_prim_all_enabled(True)
+        x_ep = paddle.to_tensor(x_neg, stop_gradient=False)
+        fn(x_ep).backward()
+        np.testing.assert_allclose(
+            x_ep.grad.numpy(), x_ref.grad.numpy(), rtol=1e-5, atol=1e-7
+        )
+
+    def test_1st_and_2nd_order_moderate_range_and_fp16(self):
+        x_np = np.linspace(-5.0, 5.0, 100, dtype=np.float32)
+
+        def fn(x):
+            y = paddle.nn.functional.silu(x)
+            dy = paddle.grad(y.sum(), x, create_graph=True)[0]
+            return dy.sum()
+
+        x_e = paddle.to_tensor(x_np, stop_gradient=False)
+        fn(x_e).backward()
+
+        core._set_prim_all_enabled(True)
+        for backend in self._pir_backends():
+            sfn = paddle.jit.to_static(fn, backend=backend, full_graph=True)
+            x_s = paddle.to_tensor(x_np, stop_gradient=False)
+            sfn(x_s).backward()
+            np.testing.assert_allclose(
+                x_s.grad.numpy(), x_e.grad.numpy(), rtol=1e-5, atol=1e-5
+            )
+
+        if self._is_gpu():
+            def fn_fp16(x):
+                return paddle.nn.functional.silu(x).sum()
+
+            x16_np = np.linspace(-3.0, 3.0, 16, dtype=np.float16)
+            core._set_prim_all_enabled(False)
+            x16_e = paddle.to_tensor(x16_np, stop_gradient=False)
+            fn_fp16(x16_e).backward()
+
+            core._set_prim_all_enabled(True)
+            for backend in self._pir_backends():
+                sfn16 = paddle.jit.to_static(
+                    fn_fp16, backend=backend, full_graph=True
+                )
+                x16_s = paddle.to_tensor(x16_np, stop_gradient=False)
+                sfn16(x16_s).backward()
+                np.testing.assert_allclose(
+                    x16_s.grad.numpy(),
+                    x16_e.grad.numpy(),
+                    rtol=1e-2,
+                    atol=1e-2,
+                )
 
 
 if __name__ == '__main__':

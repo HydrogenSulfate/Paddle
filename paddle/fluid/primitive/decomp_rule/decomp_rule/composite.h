@@ -138,11 +138,11 @@ Tensor p_norm_decomp(const Tensor& x,
   } else if (porder == INFINITY) {
     // +INF-norm
     res = abs<T>(x_tmp);
-    res = max<T>(x_tmp, reduce_axis, keepdim);
+    res = max<T>(res, reduce_axis, keepdim);
   } else if (porder == -INFINITY) {
     // -INF-norm
     res = abs<T>(x_tmp);
-    res = min<T>(x_tmp, reduce_axis, keepdim);
+    res = min<T>(res, reduce_axis, keepdim);
   } else {
     // vanilla p-norm
     auto porder_tensor = full_scalar<T>(porder, x_tmp.dtype(), x_tmp.place());

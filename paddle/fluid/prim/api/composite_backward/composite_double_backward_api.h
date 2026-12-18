@@ -613,7 +613,7 @@ void matmul_double_grad(const Tensor& x,
           get_reduce_dims(dx, tdout_ndim, tx_ndim, &tx_dims);
 
       if (!x_grad_reduce_dims.empty()) {
-        dx = sum<T>(dx, IntArray(x_grad_reduce_dims), dy.dtype(), true);
+        dx = sum<T>(dx, IntArray(x_grad_reduce_dims), dx.dtype(), true);
       }
       dx = reshape<T>(dx, IntArray(tx_dims));
     }
@@ -799,9 +799,23 @@ void add_double_grad(const Tensor& y,
     if (grad_x_grad && grad_y_grad) {
       set_output<T>(grad_x_grad.get() + grad_y_grad.get(), grad_out_grad);
     } else if (grad_x_grad) {
-      by_pass<T>(grad_x_grad.get(), grad_out_grad);
+      if (grad_x_grad.get().dims() != grad_out.dims()) {
+        set_output<T>(
+            expand<T>(grad_x_grad.get(),
+                      IntArray(common::vectorize(grad_out.dims()))),
+            grad_out_grad);
+      } else {
+        by_pass<T>(grad_x_grad.get(), grad_out_grad);
+      }
     } else if (grad_y_grad) {
-      by_pass<T>(grad_y_grad.get(), grad_out_grad);
+      if (grad_y_grad.get().dims() != grad_out.dims()) {
+        set_output<T>(
+            expand<T>(grad_y_grad.get(),
+                      IntArray(common::vectorize(grad_out.dims()))),
+            grad_out_grad);
+      } else {
+        by_pass<T>(grad_y_grad.get(), grad_out_grad);
+      }
     } else {
       set_output<T>(
           full<T>(
@@ -881,6 +895,32 @@ void linear_v2_double_grad(const Tensor& input,
                            Tensor* input_grad,
                            Tensor* weight_grad,
                            Tensor* grad_out_grad) {
+  if (!grad_input_grad && !grad_weight_grad && grad_bias_grad &&
+      grad_out_grad) {
+    if (input_grad) {
+      set_output<T>(full<T>(common::vectorize(input.dims()),
+                            0.0,
+                            input.dtype(),
+                            input.place()),
+                    input_grad);
+    }
+    if (weight_grad) {
+      set_output<T>(full<T>(common::vectorize(weight.dims()),
+                            0.0,
+                            weight.dtype(),
+                            weight.place()),
+                    weight_grad);
+    }
+    if (grad_bias_grad.get().dims() == grad_out.dims()) {
+      by_pass<T>(grad_bias_grad.get(), grad_out_grad);
+    } else {
+      set_output<T>(
+          expand<T>(grad_bias_grad.get(),
+                    IntArray(common::vectorize(grad_out.dims()))),
+          grad_out_grad);
+    }
+    return;
+  }
   matmul_double_grad<T>(input,
                         weight,
                         grad_out,
@@ -892,7 +932,7 @@ void linear_v2_double_grad(const Tensor& input,
                         weight_grad,
                         grad_out_grad);
   if (grad_bias_grad && grad_out_grad) {
-    auto tmp = grad_out_grad + grad_bias_grad.get();
+    auto tmp = *grad_out_grad + grad_bias_grad.get();
     set_output<T>(tmp, grad_out_grad);
   }
 }

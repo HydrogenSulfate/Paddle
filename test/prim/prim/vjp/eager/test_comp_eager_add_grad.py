@@ -101,5 +101,54 @@ class TestAddGradComp(unittest.TestCase):
         core.set_prim_eager_enabled(False)
 
 
+class TestAddDoubleGradSingleBranchBroadcast(unittest.TestCase):
+    def setUp(self):
+        self._was_dynamic = paddle.in_dynamic_mode()
+        self._orig_prim_eager = core._is_eager_prim_enabled()
+        self._orig_prim_fwd = core._is_fwd_prim_enabled()
+        self._orig_prim_bwd = core._is_bwd_prim_enabled()
+        paddle.disable_static()
+
+    def tearDown(self):
+        core.set_prim_eager_enabled(self._orig_prim_eager)
+        core._set_prim_forward_enabled(self._orig_prim_fwd)
+        core._set_prim_backward_enabled(self._orig_prim_bwd)
+        if not self._was_dynamic:
+            paddle.enable_static()
+
+    def test_single_branch_broadcast(self):
+        cases = [
+            ([4, 3], [3], False, True),
+            ([3], [4, 3], True, False),
+            ([4, 1], [4, 3], True, False),
+            ([], [4, 3], True, False),
+        ]
+        # Test both toggling prim_eager on 2nd grad (direct add_double_grad
+        # composite call) and full prim_eager enabled.
+        for prim_1st, prim_2nd in [(False, False), (False, True), (True, True)]:
+            for x_shape, y_shape, x_req, y_req in cases:
+                core.set_prim_eager_enabled(prim_1st)
+                core._set_prim_all_enabled(prim_1st)
+                x = paddle.randn(x_shape)
+                x.stop_gradient = not x_req
+                y = paddle.randn(y_shape)
+                y.stop_gradient = not y_req
+                dout = paddle.randn([4, 3])
+                dout.stop_gradient = False
+                z = x + y
+                target = x if x_req else y
+                (dt,) = paddle.grad(
+                    z, [target], grad_outputs=dout, create_graph=True
+                )
+                v = paddle.randn(list(target.shape))
+                core.set_prim_eager_enabled(prim_2nd)
+                (ddout,) = paddle.grad((dt * v).sum(), [dout])
+                expected = np.broadcast_to(v.numpy(), [4, 3])
+                self.assertEqual(list(ddout.shape), [4, 3])
+                np.testing.assert_allclose(
+                    ddout.numpy(), expected, rtol=1e-6, atol=1e-6
+                )
+
+
 if __name__ == '__main__':
     unittest.main()

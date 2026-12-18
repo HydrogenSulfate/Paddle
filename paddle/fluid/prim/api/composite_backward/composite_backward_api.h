@@ -19,6 +19,7 @@
 #endif
 
 #include <math.h>
+#include <algorithm>
 
 #include "paddle/common/ddim.h"
 #include "paddle/fluid/prim/api/all.h"
@@ -89,14 +90,13 @@ void silu_grad(const Tensor& x,
         org_dtype == DataType::FLOAT16 || org_dtype == DataType::BFLOAT16;
     if (need_cast) {
       auto x_cast = cast<T>(x, DataType::FLOAT32);
-      auto out_cast = cast<T>(out, DataType::FLOAT32);
       auto out_grad_cast = cast<T>(out_grad, DataType::FLOAT32);
-      auto sigmoid = 1.0 / (1.0 + exp<T>(-x_cast));
-      auto res = out_grad_cast * sigmoid * (1.0 + x_cast - out_cast);
+      auto sig = sigmoid<T>(x_cast);
+      auto res = out_grad_cast * (sig * (1.0 + x_cast * (1.0 - sig)));
       set_output<T>(cast<T>(res, org_dtype), x_grad);
     } else {
-      auto sigmoid = 1.0 / (1.0 + exp<T>(-x));
-      auto res = out_grad * sigmoid * (1.0 + x - out);
+      auto sig = sigmoid<T>(x);
+      auto res = out_grad * (sig * (1.0 + x * (1.0 - sig)));
       set_output<T>(res, x_grad);
     }
   }
@@ -340,36 +340,29 @@ void sum_grad(const Tensor& x,
   std::vector<int64_t> x_dim = common::vectorize<int64_t>(x.dims());
   int64_t axis_size = axis.size();
   int64_t x_dim_size = x_dim.size();
-  reduce_all = false;
+  if (x_dim_size == 0) {
+    by_pass<T>(out_grad, x_grad);
+    return;
+  }
   if (reduce_all || axis_size == 0 || axis_size == x_dim_size) {
     reduce_all = true;
   } else {
     reduce_all = false;
   }
   auto x_grad_tmp = Tensor();
-  if (x_dim_size == 1) {
+  if (x_dim_size == 1 || reduce_all || keepdim) {
     x_grad_tmp = out_grad.expand(IntArray(x_dim));
   } else {
-    if (!keepdim) {
-      auto axis_ = std::vector<int64_t>();
-      if (reduce_all) {
-        for (int64_t i = 0; i < x_dim_size; i++) {
-          axis_.push_back(i);
-        }
-      } else {
-        axis_ = axis.GetData();
-        for (int64_t i = 0; i < axis_size; i++) {
-          if (axis[i] < 0) {
-            axis_[i] = axis[i] + x_dim_size;
-          }
-        }
+    auto axis_ = axis.GetData();
+    for (int64_t i = 0; i < axis_size; i++) {
+      if (axis[i] < 0) {
+        axis_[i] = axis[i] + x_dim_size;
       }
-      auto out_grad_shape = get_unsqueeze_dims(out_grad, axis_);
-      auto out_grad_ = reshape<T>(out_grad, out_grad_shape);
-      x_grad_tmp = out_grad_.expand(IntArray(x_dim));
-    } else {
-      x_grad_tmp = out_grad.expand(IntArray(x_dim));
     }
+    std::sort(axis_.begin(), axis_.end());
+    auto out_grad_shape = get_unsqueeze_dims(out_grad, axis_);
+    auto out_grad_ = reshape<T>(out_grad, out_grad_shape);
+    x_grad_tmp = out_grad_.expand(IntArray(x_dim));
   }
 
   set_output<T>(x_grad_tmp, x_grad);
@@ -711,7 +704,8 @@ void slice_grad(const Tensor& input,
     if (decrease_size > 0) {
       if (decrease_size == static_cast<size_t>(in_dims.size())) {
         // all dims decrease
-        out_dims = common::make_ddim(std::vector<int>(decrease_size, 1));
+        origin_out_shape.assign(rank, 1);
+        out_dims = common::make_ddim(origin_out_shape);
       } else {
         origin_out_shape.resize(out_dims.size() + decrease_size, -1);
         for (size_t i = 0; i < decrease_size; ++i) {
@@ -730,39 +724,57 @@ void slice_grad(const Tensor& input,
     }
 
     std::vector<int> offsets(rank, 0);
-    std::vector<int> extents(rank, 0);
-    for (size_t i = 0; i < rank; ++i) {
-      offsets[i] = 0;
-      extents[i] = out_dims[i];
-    }
     for (size_t i = 0; i < axes.size(); ++i) {
       int axis = axes[i];
       int64_t start = starts[i] < 0 ? (starts[i] + in_dims[axis]) : starts[i];
       start = std::max(start, static_cast<int64_t>(0));
-      offsets[axis] = start;
+      if (in_dims[axis] >= 0) {
+        start = std::min(start, in_dims[axis]);
+      }
+      offsets[axis] = static_cast<int>(start);
     }
 
     std::vector<int> paddings;
+    paddings.reserve(2 * rank);
+    bool empty_slice = false;
+    bool all_zero_pad = true;
     for (size_t i = 0; i < rank; ++i) {
+      if (out_dims[i] == 0) {
+        empty_slice = true;
+      }
       paddings.push_back(offsets[i]);
-      paddings.push_back((in_dims[i] - out_dims[i]) - offsets[i]);
-    }
-    Tensor reshape_out_grad;
-    if (out_grad.shape().size() == 0) {
-      reshape_out_grad = full<T>({1}, 1, input.dtype(), input.place());
-    } else {
-      reshape_out_grad = out_grad;
+      int64_t right_pad =
+          (in_dims[i] >= 0 && out_dims[i] >= 0)
+              ? std::max(in_dims[i] - out_dims[i] - offsets[i], int64_t(0))
+              : 0;
+      paddings.push_back(static_cast<int>(right_pad));
+      if (offsets[i] != 0 || right_pad != 0) {
+        all_zero_pad = false;
+      }
     }
 
-    if (decrease_size > 0 &&
-        (decrease_size != static_cast<size_t>(in_dims.size()))) {
-      auto out_tmp =
-          pad<T>(reshape<T>(reshape_out_grad, origin_out_shape), paddings, 0.0);
-      set_output<T>(out_tmp, input_grad);
-    } else {
-      auto out_tmp = pad<T>(reshape_out_grad, paddings, 0.0);
-      set_output<T>(out_tmp, input_grad);
+    if (empty_slice) {
+      set_output<T>(full<T>(common::vectorize(in_dims),
+                            0.0,
+                            out_grad.dtype(),
+                            out_grad.place()),
+                    input_grad);
+      return;
     }
+
+    if (all_zero_pad) {
+      if (decrease_size == 0) {
+        by_pass<T>(out_grad, input_grad);
+      } else {
+        set_output<T>(reshape<T>(out_grad, origin_out_shape), input_grad);
+      }
+      return;
+    }
+
+    Tensor reshape_out_grad =
+        decrease_size > 0 ? reshape<T>(out_grad, origin_out_shape) : out_grad;
+    auto out_tmp = pad<T>(reshape_out_grad, paddings, 0.0);
+    set_output<T>(out_tmp, input_grad);
   }
 }
 
@@ -2070,6 +2082,28 @@ void p_norm_grad(const Tensor& x,
     if (porder == 0.0) {
       // dx = 0
       x_grad_tmp = full<T>(x.shape(), 0, x.dtype(), x.place());
+    } else if (porder == 2.0) {
+      // dx = x * (dy / y) in float32 for fp16/bf16; compute scale_v on the
+      // reduced shape and reshape once when !keepdim && !asvector.
+      auto org_dtype = x.dtype();
+      bool need_cast = org_dtype == DataType::FLOAT16 ||
+                       org_dtype == DataType::BFLOAT16;
+      Tensor x_mt = need_cast ? cast<T>(x, DataType::FLOAT32) : x;
+      Tensor out_mt = need_cast ? cast<T>(out, DataType::FLOAT32) : out;
+      Tensor out_grad_mt =
+          need_cast ? cast<T>(out_grad, DataType::FLOAT32) : out_grad;
+      auto zero_s = full<T>({}, 0.0, out_mt.dtype(), out_mt.place());
+      auto one_s = full<T>({}, 1.0, out_mt.dtype(), out_mt.place());
+      auto zero_mask = equal<T>(out_mt, zero_s);
+      auto safe_out = masked_fill<T>(out_mt, zero_mask, one_s);
+      auto scale_v = masked_fill<T>(out_grad_mt / safe_out, zero_mask, zero_s);
+      if (!keepdim && !asvector && x.dims().size() > 0) {
+        auto expand_shape = common::vectorize(scale_v.dims());
+        expand_shape.insert(expand_shape.begin() + axis, 1);
+        scale_v = reshape<T>(scale_v, expand_shape);
+      }
+      auto res = x_mt * scale_v;
+      x_grad_tmp = need_cast ? cast<T>(res, org_dtype) : res;
     } else {
       /* generic case formula:
           dx = {
@@ -2082,7 +2116,11 @@ void p_norm_grad(const Tensor& x,
       // firstly expand output_grad to same ndim with x for convenience
       if (!keepdim) {
         auto expand_shape = common::vectorize(out_grad.dims());
-        expand_shape.insert(expand_shape.begin() + axis, 1);
+        if (asvector) {
+          expand_shape = std::vector<int64_t>(x.dims().size(), 1);
+        } else {
+          expand_shape.insert(expand_shape.begin() + axis, 1);
+        }
         expand_out_grad = reshape<T>(out_grad, expand_shape);
         expand_out = reshape<T>(out, expand_shape);
       }
@@ -2091,16 +2129,6 @@ void p_norm_grad(const Tensor& x,
         // dx = dy * sign(x)
         auto x_sign = sign<T>(x);
         x_grad_tmp = x_sign * expand_out_grad;
-      } else if (porder == 2.0) {
-        // dx = dy * (x / y)
-        x_grad_tmp = x / expand_out;
-        // fill zero to avoid division by zero
-        auto _zero_tensor =
-            full<T>(common::vectorize(x.dims()), 0.0, x.dtype(), x.place());
-        auto finite_mask = isfinite<T>(x_grad_tmp);
-        x_grad_tmp = where<T>(finite_mask, x_grad_tmp, _zero_tensor);
-        x_grad_tmp = expand_out_grad * (x_grad_tmp);
-
       } else if (porder == INFINITY || porder == -INFINITY) {
         // dy * sgn(x) * (x==y), if p == +-inf.
         auto x_abs = abs<T>(x);
@@ -2108,9 +2136,13 @@ void p_norm_grad(const Tensor& x,
             cast<T>(bitwise_or<T>(equal<T>(x_abs, expand_out), isnan<T>(x_abs)),
                     expand_out.dtype());
         auto x_sign = sign<T>(x);
+        std::vector<int64_t> reduce_axis = {};
+        if (!asvector) {
+          reduce_axis.push_back(axis);
+        }
         x_grad_tmp =
             x_sign * ((expand_out_grad /
-                       sum<T>(mask, {axis}, expand_out_grad.dtype(), true)) *
+                       sum<T>(mask, reduce_axis, expand_out_grad.dtype(), true)) *
                       mask);
 
       } else if (porder < 1.0) {

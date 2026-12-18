@@ -552,5 +552,80 @@ class TestMatmulTripleGradComp(unittest.TestCase):
     core.set_prim_eager_enabled(False)
 
 
+class TestMatmulDoubleGradBroadcast(unittest.TestCase):
+    def setUp(self):
+        self._was_dynamic = paddle.in_dynamic_mode()
+        self._orig_prim_eager = core._is_eager_prim_enabled()
+        paddle.disable_static()
+        core.set_prim_eager_enabled(False)
+
+    def tearDown(self):
+        core.set_prim_eager_enabled(self._orig_prim_eager)
+        if not self._was_dynamic:
+            paddle.enable_static()
+
+    def test_3d_broadcast_y_grad_nullptr(self):
+        # Exercises dx broadcast reduction when y_grad == nullptr (dy uninitialized)
+        x_np = np.ones((1, 2, 3), dtype="float32")
+        y_np = np.ones((2, 3, 4), dtype="float32")
+        x = paddle.to_tensor(x_np, stop_gradient=False)
+        y = paddle.to_tensor(y_np, stop_gradient=False)
+        z = paddle.matmul(x, y)
+        (gy,) = paddle.grad(z.sum(), [y], create_graph=True)
+        (dx2,) = paddle.grad(gy.sum(), [x])
+        self.assertEqual(list(dx2.shape), [1, 2, 3])
+        np.testing.assert_allclose(
+            dx2.numpy(), np.full_like(x_np, 8.0), rtol=1e-5, atol=1e-5
+        )
+
+    def test_3d_broadcast_y_no_grad(self):
+        np.random.seed(7)
+        x_np = np.random.randn(1, 2, 3).astype("float32")
+        y_np = np.random.randn(2, 3, 4).astype("float32")
+        x = paddle.to_tensor(x_np, stop_gradient=False)
+        y = paddle.to_tensor(y_np, stop_gradient=True)
+        z = paddle.matmul(x, y)
+        (gx,) = paddle.grad(z.sum(), [x], create_graph=True)
+        gx.sum().backward()
+        if x.grad is not None:
+            self.assertEqual(list(x.grad.shape), [1, 2, 3])
+            np.testing.assert_allclose(
+                x.grad.numpy(), np.zeros_like(x_np), atol=1e-6
+            )
+
+        x2 = paddle.to_tensor(x_np, stop_gradient=False)
+        y2 = paddle.to_tensor(y_np, stop_gradient=True)
+        z2 = paddle.matmul(x2, y2)
+        (gx2,) = paddle.grad((z2 * z2).sum(), [x2], create_graph=True)
+        gx2.sum().backward()
+        ones_x = np.ones_like(x_np)
+        expected_x2_grad = (
+            2.0
+            * np.matmul(np.matmul(ones_x, y_np), np.swapaxes(y_np, -1, -2)).sum(
+                axis=0, keepdims=True
+            )
+        )
+        self.assertEqual(list(x2.grad.shape), [1, 2, 3])
+        np.testing.assert_allclose(
+            x2.grad.numpy(), expected_x2_grad, rtol=1e-4, atol=1e-4
+        )
+
+    def test_3d_broadcast_both_grad(self):
+        np.random.seed(8)
+        x_np = np.random.randn(1, 2, 3).astype("float32")
+        y_np = np.random.randn(2, 3, 4).astype("float32")
+        dout_np = np.random.randn(2, 2, 4).astype("float32")
+        u_np = np.random.randn(1, 2, 3).astype("float32")
+        x = paddle.to_tensor(x_np, stop_gradient=False)
+        y = paddle.to_tensor(y_np, stop_gradient=True)
+        dout = paddle.to_tensor(dout_np, stop_gradient=False)
+        z = paddle.matmul(x, y)
+        (gx,) = paddle.grad(z, [x], grad_outputs=dout, create_graph=True)
+        (ddout,) = paddle.grad((gx * paddle.to_tensor(u_np)).sum(), [dout])
+        expected = np.matmul(u_np, y_np)
+        self.assertEqual(list(ddout.shape), [2, 2, 4])
+        np.testing.assert_allclose(ddout.numpy(), expected, rtol=1e-5, atol=1e-5)
+
+
 if __name__ == '__main__':
     unittest.main()

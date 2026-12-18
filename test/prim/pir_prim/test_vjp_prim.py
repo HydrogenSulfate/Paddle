@@ -127,15 +127,13 @@ class TestVjpPrim(unittest.TestCase):
                 )
             expand_op = pir_program.global_block().ops[-1]
             self.assertEqual(len(grad_outs), 1)
-            self.assertEqual(len(pir_program.global_block().ops), 8)
+            self.assertEqual(len(pir_program.global_block().ops), 6)
             self.assertTrue(expand_op.result(0).is_same(grad_outs[0][0]))
             all_op_names = [
                 "pd_op.full",
                 "pd_op.full",
                 "pd_op.full_int_array",
                 "pd_op.sum",
-                "pd_op.full_int_array",
-                "pd_op.reshape",
                 "pd_op.full_int_array",
                 "pd_op.expand",
             ]

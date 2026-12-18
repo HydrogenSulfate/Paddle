@@ -19,6 +19,7 @@ from op_test import OpTest
 from utils import dygraph_guard
 
 import paddle
+from paddle.framework import core
 from paddle.static import InputSpec
 
 np.random.seed(100)
@@ -216,6 +217,74 @@ class TestReduceAsDynamicShape(unittest.TestCase):
             res = self.base_net("static")
             for ref, actual in zip(res_ref, res):
                 np.testing.assert_allclose(ref, actual, rtol=self.tol)
+
+
+class TestReduceAsGradDecomp(unittest.TestCase):
+    def setUp(self):
+        self._was_dynamic = paddle.in_dynamic_mode()
+        self._orig_prim_fwd = core._is_fwd_prim_enabled()
+        self._orig_prim_bwd = core._is_bwd_prim_enabled()
+        self._orig_skip_dynamic = paddle.get_flags(["FLAGS_prim_skip_dynamic"])[
+            "FLAGS_prim_skip_dynamic"
+        ]
+        self._orig_enable_dynamic = paddle.get_flags(
+            ["FLAGS_prim_enable_dynamic"]
+        )["FLAGS_prim_enable_dynamic"]
+        paddle.disable_static()
+        core._set_prim_all_enabled(False)
+
+    def tearDown(self):
+        core._set_prim_forward_enabled(self._orig_prim_fwd)
+        core._set_prim_backward_enabled(self._orig_prim_bwd)
+        paddle.set_flags(
+            {
+                "FLAGS_prim_skip_dynamic": self._orig_skip_dynamic,
+                "FLAGS_prim_enable_dynamic": self._orig_enable_dynamic,
+            }
+        )
+        if not self._was_dynamic:
+            paddle.enable_static()
+
+    def test_static_and_dynamic_rank_reduction_pir(self):
+        paddle.set_flags(
+            {"FLAGS_prim_skip_dynamic": False, "FLAGS_prim_enable_dynamic": True}
+        )
+
+        def fn(x, y):
+            z = x * y
+            dy = paddle.grad(z.sum(), y, create_graph=True)[0]
+            return dy.sum()
+
+        backends = [None]
+        if (
+            paddle.is_compiled_with_cinn()
+            and paddle.is_compiled_with_cuda()
+            and paddle.get_device().startswith("gpu")
+        ):
+            backends.append("CINN")
+
+        for y_shape in [[1], [3], [4, 1], []]:
+            x_np = np.random.randn(4, 3).astype("float32")
+            y_np = np.array(np.random.randn(*y_shape), dtype="float32")
+
+            core._set_prim_all_enabled(False)
+            x_e = paddle.to_tensor(x_np, stop_gradient=False)
+            y_e = paddle.to_tensor(y_np, stop_gradient=False)
+            fn(x_e, y_e).backward()
+
+            core._set_prim_all_enabled(True)
+            run_backends = backends if y_shape == [1] else [None]
+            for backend in run_backends:
+                sfn = paddle.jit.to_static(
+                    fn, backend=backend, full_graph=True
+                )
+                x_s = paddle.to_tensor(x_np, stop_gradient=False)
+                y_s = paddle.to_tensor(y_np, stop_gradient=False)
+                sfn(x_s, y_s).backward()
+                self.assertEqual(list(x_s.grad.shape), [4, 3])
+                np.testing.assert_allclose(
+                    x_s.grad.numpy(), x_e.grad.numpy(), rtol=1e-5, atol=1e-5
+                )
 
 
 if __name__ == "__main__":

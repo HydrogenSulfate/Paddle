@@ -2112,7 +2112,6 @@
   infer_meta :
       func : GeneralTernaryGradInferMeta
       param : [input, weight, grad_out]
-  no_need_buffer: input
   composite: linear_v2_double_grad(input, weight, grad_out, grad_input_grad, grad_weight_grad, grad_bias_grad, transpose_weight,input_grad, weight_grad, grad_out_grad)
 
 - backward_op : linear_v2_grad

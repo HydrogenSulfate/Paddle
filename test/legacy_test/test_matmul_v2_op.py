@@ -29,6 +29,7 @@ import paddle
 import paddle.distributed as dist
 from paddle import base
 from paddle.base import core
+from paddle.static import InputSpec
 
 
 def reference_matmul(X, Y, transpose_X=False, transpose_Y=False):
@@ -1018,6 +1019,235 @@ class TestMatMulOp_trans_y(TestMatMulV2Op):
             ['X', 'Y'],
             'Out',
             check_pir=True,
+        )
+
+
+class TestMatmulGradDecomp1DAndDynamic(unittest.TestCase):
+    def setUp(self):
+        self._was_dynamic = paddle.in_dynamic_mode()
+        self._orig_prim_fwd = core._is_fwd_prim_enabled()
+        self._orig_prim_bwd = core._is_bwd_prim_enabled()
+        self._orig_skip_dynamic = paddle.get_flags(["FLAGS_prim_skip_dynamic"])[
+            "FLAGS_prim_skip_dynamic"
+        ]
+        self._orig_enable_dynamic = paddle.get_flags(
+            ["FLAGS_prim_enable_dynamic"]
+        )["FLAGS_prim_enable_dynamic"]
+        paddle.disable_static()
+        core._set_prim_all_enabled(False)
+
+    def tearDown(self):
+        core._set_prim_forward_enabled(self._orig_prim_fwd)
+        core._set_prim_backward_enabled(self._orig_prim_bwd)
+        paddle.set_flags(
+            {
+                "FLAGS_prim_skip_dynamic": self._orig_skip_dynamic,
+                "FLAGS_prim_enable_dynamic": self._orig_enable_dynamic,
+            }
+        )
+        core._check_and_set_prim_vjp_skip_default_ops()
+        if not self._was_dynamic:
+            paddle.enable_static()
+
+    def _get_train_op_names(self, static_func):
+        return [
+            op.name()
+            for op in static_func.program_cache.last()[-1][-1]
+            .train_program.program.global_block()
+            .ops
+        ]
+
+    def _pir_backends(self):
+        backends = [None]
+        if (
+            paddle.is_compiled_with_cinn()
+            and paddle.is_compiled_with_cuda()
+            and paddle.get_device().startswith("gpu")
+        ):
+            backends.append("CINN")
+        return backends
+
+    def test_1d_combinations_eager_and_pir(self):
+        np.random.seed(123)
+        cases = [
+            ([4], [4], False, False),
+            ([4], [4], True, False),
+            ([4], [4], False, True),
+            ([4], [4], True, True),
+            ([4], [4, 3], False, False),
+            ([4], [4, 3], True, False),
+            ([4], [3, 4], True, True),
+            ([3, 4], [4], False, False),
+            ([3, 4], [4], False, True),
+            ([4, 3], [4], True, True),
+            ([4], [2, 4, 3], False, False),
+            ([4], [2, 3, 4], True, True),
+            ([2, 3, 4], [4], False, False),
+            ([2, 4, 3], [4], True, True),
+        ]
+        cinn_cases = {
+            (tuple([4]), tuple([4]), True, False),
+            (tuple([4]), tuple([4, 3]), True, False),
+        }
+        for x_shape, y_shape, tx, ty in cases:
+            x_np = np.random.randn(*x_shape).astype("float32")
+            y_np = np.random.randn(*y_shape).astype("float32")
+
+            def make_fn(trans_x, trans_y):
+                def fn(x, y):
+                    return paddle.matmul(
+                        x, y, transpose_x=trans_x, transpose_y=trans_y
+                    ).sum()
+
+                return fn
+
+            fn = make_fn(tx, ty)
+            core._set_prim_all_enabled(False)
+            x_e = paddle.to_tensor(x_np, stop_gradient=False)
+            y_e = paddle.to_tensor(y_np, stop_gradient=False)
+            fn(x_e, y_e).backward()
+
+            # Cross-check against reference matmul with 1-D transpose ignored
+            eff_tx = tx and len(x_shape) >= 2
+            eff_ty = ty and len(y_shape) >= 2
+            x_ref = paddle.to_tensor(x_np, stop_gradient=False)
+            y_ref = paddle.to_tensor(y_np, stop_gradient=False)
+            make_fn(eff_tx, eff_ty)(x_ref, y_ref).backward()
+            np.testing.assert_allclose(
+                x_e.grad.numpy(), x_ref.grad.numpy(), rtol=1e-5, atol=1e-5
+            )
+            np.testing.assert_allclose(
+                y_e.grad.numpy(), y_ref.grad.numpy(), rtol=1e-5, atol=1e-5
+            )
+
+            core._set_prim_all_enabled(True)
+            core._clear_prim_vjp_skip_default_ops()
+            backends = (
+                self._pir_backends()
+                if (tuple(x_shape), tuple(y_shape), tx, ty) in cinn_cases
+                else [None]
+            )
+            for backend in backends:
+                sfn = paddle.jit.to_static(
+                    fn, backend=backend, full_graph=True
+                )
+                x_s = paddle.to_tensor(x_np, stop_gradient=False)
+                y_s = paddle.to_tensor(y_np, stop_gradient=False)
+                sfn(x_s, y_s).backward()
+                self.assertNotIn(
+                    "pd_op.matmul_grad", self._get_train_op_names(sfn)
+                )
+                self.assertEqual(list(x_s.grad.shape), x_shape)
+                self.assertEqual(list(y_s.grad.shape), y_shape)
+                np.testing.assert_allclose(
+                    x_s.grad.numpy(), x_e.grad.numpy(), rtol=1e-5, atol=1e-5
+                )
+                np.testing.assert_allclose(
+                    y_s.grad.numpy(), y_e.grad.numpy(), rtol=1e-5, atol=1e-5
+                )
+
+    def test_1d_dynamic_2nd_order_and_no_spurious_reduce_as_pir(self):
+        paddle.set_flags(
+            {"FLAGS_prim_skip_dynamic": False, "FLAGS_prim_enable_dynamic": True}
+        )
+        np.random.seed(124)
+
+        def fn_1d_2nd(x, y):
+            z = paddle.matmul(x, y)
+            gx, gy = paddle.grad(z, [x, y], create_graph=True)
+            return (gx * gx).sum() + (gy * gy).sum()
+
+        x1_np = np.random.randn(6).astype("float32")
+        y1_np = np.random.randn(6).astype("float32")
+        core._set_prim_all_enabled(False)
+        x1_e = paddle.to_tensor(x1_np, stop_gradient=False)
+        y1_e = paddle.to_tensor(y1_np, stop_gradient=False)
+        fn_1d_2nd(x1_e, y1_e).backward()
+
+        core._set_prim_all_enabled(True)
+        core._clear_prim_vjp_skip_default_ops()
+        for backend in self._pir_backends():
+            sfn_1d = paddle.jit.to_static(
+                fn_1d_2nd,
+                input_spec=[
+                    InputSpec([-1], "float32"),
+                    InputSpec([-1], "float32"),
+                ],
+                backend=backend,
+                full_graph=True,
+            )
+            x1_s = paddle.to_tensor(x1_np, stop_gradient=False)
+            y1_s = paddle.to_tensor(y1_np, stop_gradient=False)
+            sfn_1d(x1_s, y1_s).backward()
+            self.assertNotIn(
+                "pd_op.matmul_grad", self._get_train_op_names(sfn_1d)
+            )
+            np.testing.assert_allclose(
+                x1_s.grad.numpy(), x1_e.grad.numpy(), rtol=1e-5, atol=1e-5
+            )
+            np.testing.assert_allclose(
+                y1_s.grad.numpy(), y1_e.grad.numpy(), rtol=1e-5, atol=1e-5
+            )
+
+        def fn_2d(x, y):
+            return paddle.matmul(x, y).sum()
+
+        x2_np = np.random.randn(5, 4).astype("float32")
+        y2_np = np.random.randn(4, 3).astype("float32")
+        core._set_prim_all_enabled(False)
+        x2_e = paddle.to_tensor(x2_np, stop_gradient=False)
+        y2_e = paddle.to_tensor(y2_np, stop_gradient=False)
+        fn_2d(x2_e, y2_e).backward()
+
+        core._set_prim_all_enabled(True)
+        core._clear_prim_vjp_skip_default_ops()
+        sfn_2d = paddle.jit.to_static(
+            fn_2d,
+            input_spec=[
+                InputSpec([-1, 4], "float32"),
+                InputSpec([4, 3], "float32"),
+            ],
+            backend=None,
+            full_graph=True,
+        )
+        x2_s = paddle.to_tensor(x2_np, stop_gradient=False)
+        y2_s = paddle.to_tensor(y2_np, stop_gradient=False)
+        sfn_2d(x2_s, y2_s).backward()
+        ops_2d = self._get_train_op_names(sfn_2d)
+        self.assertNotIn("pd_op.matmul_grad", ops_2d)
+        self.assertNotIn("pd_op.reduce_as", ops_2d)
+        np.testing.assert_allclose(
+            x2_s.grad.numpy(), x2_e.grad.numpy(), rtol=1e-5, atol=1e-5
+        )
+        np.testing.assert_allclose(
+            y2_s.grad.numpy(), y2_e.grad.numpy(), rtol=1e-5, atol=1e-5
+        )
+
+        x3_np = np.random.randn(2, 5, 4).astype("float32")
+        core._set_prim_all_enabled(False)
+        x3_e = paddle.to_tensor(x3_np, stop_gradient=False)
+        y3_e = paddle.to_tensor(y2_np, stop_gradient=False)
+        fn_2d(x3_e, y3_e).backward()
+
+        core._set_prim_all_enabled(True)
+        core._clear_prim_vjp_skip_default_ops()
+        sfn_3d = paddle.jit.to_static(
+            fn_2d,
+            input_spec=[
+                InputSpec([-1, -1, 4], "float32"),
+                InputSpec([4, 3], "float32"),
+            ],
+            backend=None,
+            full_graph=True,
+        )
+        x3_s = paddle.to_tensor(x3_np, stop_gradient=False)
+        y3_s = paddle.to_tensor(y2_np, stop_gradient=False)
+        sfn_3d(x3_s, y3_s).backward()
+        np.testing.assert_allclose(
+            x3_s.grad.numpy(), x3_e.grad.numpy(), rtol=1e-5, atol=1e-5
+        )
+        np.testing.assert_allclose(
+            y3_s.grad.numpy(), y3_e.grad.numpy(), rtol=1e-5, atol=1e-5
         )
 
 

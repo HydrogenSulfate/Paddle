@@ -169,5 +169,109 @@ class TestAccuracyCompatible(unittest.TestCase):
             )
 
 
+class TestLinearV2DoubleGrad(unittest.TestCase):
+    def setUp(self):
+        self._was_dynamic = paddle.in_dynamic_mode()
+        paddle.disable_static()
+
+    def tearDown(self):
+        if not self._was_dynamic:
+            paddle.enable_static()
+
+    def _run_linear_double_grad_case(
+        self,
+        x_shape,
+        w_shape,
+        b_shape,
+        use_gx,
+        use_gw,
+        use_gb,
+        transpose_w=False,
+    ):
+        np.random.seed(42)
+        x_np = np.random.randn(*x_shape).astype("float32")
+        w_np = np.random.randn(*w_shape).astype("float32")
+        b_np = np.random.randn(*b_shape).astype("float32")
+        if transpose_w:
+            out_shape = (*x_shape[:-1], w_shape[0])
+        else:
+            out_shape = (*x_shape[:-1], w_shape[-1])
+        dout_np = np.random.randn(*out_shape).astype("float32")
+        u_np = np.random.randn(*x_shape).astype("float32")
+        v_np = np.random.randn(*w_shape).astype("float32")
+        z_np = np.random.randn(*b_shape).astype("float32")
+
+        def run_one(use_linear_v2):
+            x = paddle.to_tensor(x_np, stop_gradient=False)
+            w = paddle.to_tensor(w_np, stop_gradient=False)
+            b = paddle.to_tensor(b_np, stop_gradient=False)
+            dout = paddle.to_tensor(dout_np, stop_gradient=False)
+            if use_linear_v2:
+                y = paddle._C_ops.linear_v2(x, w, b, transpose_w)
+            else:
+                y = paddle.matmul(x, w, transpose_y=transpose_w) + b
+            gx, gw, gb = paddle.grad(
+                y, [x, w, b], grad_outputs=dout, create_graph=True
+            )
+            loss = 0
+            if use_gx:
+                loss = loss + (gx * paddle.to_tensor(u_np)).sum()
+            if use_gw:
+                loss = loss + (gw * paddle.to_tensor(v_np)).sum()
+            if use_gb:
+                loss = loss + (gb * paddle.to_tensor(z_np)).sum()
+            return paddle.grad(loss, [x, w, dout], allow_unused=True)
+
+        ref_grads = run_one(False)
+        act_grads = run_one(True)
+        for ref, act in zip(ref_grads, act_grads):
+            if ref is None:
+                if act is not None:
+                    np.testing.assert_allclose(
+                        act.numpy(), np.zeros_like(act.numpy()), atol=1e-6
+                    )
+            else:
+                self.assertIsNotNone(act)
+                self.assertEqual(list(act.shape), list(ref.shape))
+                np.testing.assert_allclose(
+                    act.numpy(), ref.numpy(), rtol=1e-5, atol=1e-5
+                )
+
+    def test_grad_input_and_grad_bias(self):
+        self._run_linear_double_grad_case(
+            [2, 3], [3, 4], [4], use_gx=True, use_gw=False, use_gb=True
+        )
+
+    def test_grad_weight_needs_input_buffer(self):
+        self._run_linear_double_grad_case(
+            [2, 3], [3, 4], [4], use_gx=False, use_gw=True, use_gb=False
+        )
+
+    def test_grad_bias_only(self):
+        self._run_linear_double_grad_case(
+            [2, 3], [3, 4], [4], use_gx=False, use_gw=False, use_gb=True
+        )
+        self._run_linear_double_grad_case(
+            [3], [3, 4], [4], use_gx=False, use_gw=False, use_gb=True
+        )
+        self._run_linear_double_grad_case(
+            [2, 3, 4], [4, 5], [5], use_gx=False, use_gw=False, use_gb=True
+        )
+
+    def test_all_three_and_3d_and_transpose(self):
+        self._run_linear_double_grad_case(
+            [2, 3, 4], [4, 5], [5], use_gx=True, use_gw=True, use_gb=True
+        )
+        self._run_linear_double_grad_case(
+            [2, 3],
+            [4, 3],
+            [4],
+            use_gx=True,
+            use_gw=True,
+            use_gb=True,
+            transpose_w=True,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

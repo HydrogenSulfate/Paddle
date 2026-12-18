@@ -25,6 +25,7 @@ from dygraph_to_static_utils import (
 )
 
 import paddle
+from paddle.framework import core
 from paddle.static import InputSpec
 
 SEED = 2020
@@ -307,6 +308,234 @@ class TestSliceZeroShapeTensor(Dy2StTestBase):
         static_func = paddle.jit.to_static(slice_zero_shape_tensor)
         y = static_func(x)
         np.testing.assert_equal(y.shape, [0, 0, 0, 0])
+
+
+class TestSliceGradDecomp(unittest.TestCase):
+    def setUp(self):
+        self._was_dynamic = paddle.in_dynamic_mode()
+        self._orig_prim_eager = core._is_eager_prim_enabled()
+        self._orig_prim_fwd = core._is_fwd_prim_enabled()
+        self._orig_prim_bwd = core._is_bwd_prim_enabled()
+        self._orig_skip_dynamic = paddle.get_flags(["FLAGS_prim_skip_dynamic"])[
+            "FLAGS_prim_skip_dynamic"
+        ]
+        self._orig_enable_dynamic = paddle.get_flags(
+            ["FLAGS_prim_enable_dynamic"]
+        )["FLAGS_prim_enable_dynamic"]
+        paddle.disable_static()
+        core.set_prim_eager_enabled(False)
+        core._set_prim_all_enabled(False)
+
+    def tearDown(self):
+        core.set_prim_eager_enabled(self._orig_prim_eager)
+        core._set_prim_forward_enabled(self._orig_prim_fwd)
+        core._set_prim_backward_enabled(self._orig_prim_bwd)
+        paddle.set_flags(
+            {
+                "FLAGS_prim_skip_dynamic": self._orig_skip_dynamic,
+                "FLAGS_prim_enable_dynamic": self._orig_enable_dynamic,
+            }
+        )
+        if not self._was_dynamic:
+            paddle.enable_static()
+
+    def _get_train_op_names(self, static_func):
+        return [
+            op.name()
+            for op in static_func.program_cache.last()[-1][-1]
+            .train_program.program.global_block()
+            .ops
+        ]
+
+    def _pir_backends(self):
+        backends = [None]
+        if (
+            paddle.is_compiled_with_cinn()
+            and paddle.is_compiled_with_cuda()
+            and paddle.get_device().startswith("gpu")
+        ):
+            backends.append("CINN")
+        return backends
+
+    def test_0d_1d_and_2d_pir(self):
+        def fn_1d(x):
+            return x[1] * 5.0
+
+        def fn_2d(x):
+            return x[1, 2] * 5.0
+
+        x1_e = paddle.to_tensor([10.0, 20.0, 30.0], stop_gradient=False)
+        fn_1d(x1_e).backward()
+        x2_e = paddle.randn([3, 4])
+        x2_e.stop_gradient = False
+        fn_2d(x2_e).backward()
+
+        core._set_prim_all_enabled(True)
+        for backend in self._pir_backends():
+            sfn_1d = paddle.jit.to_static(
+                fn_1d, backend=backend, full_graph=True
+            )
+            x1_s = paddle.to_tensor([10.0, 20.0, 30.0], stop_gradient=False)
+            sfn_1d(x1_s).backward()
+            self.assertNotIn(
+                "pd_op.slice_grad", self._get_train_op_names(sfn_1d)
+            )
+            np.testing.assert_allclose(x1_s.grad.numpy(), x1_e.grad.numpy())
+
+            sfn_2d = paddle.jit.to_static(
+                fn_2d, backend=backend, full_graph=True
+            )
+            x2_s = x2_e.detach().clone()
+            x2_s.stop_gradient = False
+            sfn_2d(x2_s).backward()
+            self.assertNotIn(
+                "pd_op.slice_grad", self._get_train_op_names(sfn_2d)
+            )
+            np.testing.assert_allclose(x2_s.grad.numpy(), x2_e.grad.numpy())
+
+    def test_0d_and_empty_slice_eager_prim(self):
+        core.set_prim_eager_enabled(True)
+        core._set_prim_all_enabled(True)
+
+        x1 = paddle.to_tensor([10.0, 20.0, 30.0], stop_gradient=False)
+        (x1[1] * 5.0).backward()
+        np.testing.assert_allclose(x1.grad.numpy(), [0.0, 5.0, 0.0])
+
+        x2 = paddle.ones([3, 4])
+        x2.stop_gradient = False
+        (x2[1, 2] * 7.0).backward()
+        expected = np.zeros((3, 4), dtype="float32")
+        expected[1, 2] = 7.0
+        np.testing.assert_allclose(x2.grad.numpy(), expected)
+
+        x3 = paddle.to_tensor([1.0, 2.0, 3.0, 4.0], stop_gradient=False)
+        paddle.slice(x3, axes=[0], starts=[5], ends=[10]).sum().backward()
+        np.testing.assert_allclose(x3.grad.numpy(), [0.0, 0.0, 0.0, 0.0])
+
+        x4 = paddle.to_tensor([1.0, 2.0, 3.0, 4.0], stop_gradient=False)
+        (
+            paddle.slice(x4, axes=[0], starts=[0], ends=[4]) * 3.0
+        ).sum().backward()
+        np.testing.assert_allclose(x4.grad.numpy(), [3.0, 3.0, 3.0, 3.0])
+
+    def test_empty_slice_start_gt_dim_pir(self):
+        core._set_prim_all_enabled(True)
+
+        def fn(x):
+            return paddle.slice(x, axes=[0], starts=[5], ends=[10]).sum()
+
+        sfn = paddle.jit.to_static(fn, backend=None, full_graph=True)
+        x = paddle.to_tensor([1.0, 2.0, 3.0, 4.0], stop_gradient=False)
+        sfn(x).backward()
+        np.testing.assert_allclose(x.grad.numpy(), [0.0, 0.0, 0.0, 0.0])
+
+    def test_dynamic_shape_slice_pir(self):
+        paddle.set_flags(
+            {"FLAGS_prim_skip_dynamic": False, "FLAGS_prim_enable_dynamic": True}
+        )
+        core._set_prim_all_enabled(True)
+
+        def fn_range(x):
+            return (x[:, 1:3] * 3.0).sum()
+
+        def fn_dec(x):
+            return (x[:, :, 1] * 4.0).sum()
+
+        def fn_4d(x):
+            return (x[:, 1:3, :, :] * 2.0).sum()
+
+        def fn_empty(x):
+            return paddle.slice(x, axes=[1], starts=[2], ends=[2]).sum()
+
+        def fn_full(x):
+            return (paddle.slice(x, axes=[1], starts=[0], ends=[4]) * 3.0).sum()
+
+        def fn_dyn_axis(x):
+            return (x[1:3, :] * 5.0).sum()
+
+        x1_np = np.arange(8, dtype="float32").reshape(2, 4)
+        expected1 = np.zeros_like(x1_np)
+        expected1[:, 1:3] = 3.0
+        x2_np = np.arange(24, dtype="float32").reshape(2, 3, 4)
+        expected2 = np.zeros_like(x2_np)
+        expected2[:, :, 1] = 4.0
+        x4_np = np.arange(2 * 4 * 3 * 5, dtype="float32").reshape(2, 4, 3, 5)
+        expected4 = np.zeros_like(x4_np)
+        expected4[:, 1:3, :, :] = 2.0
+        x5_np = np.arange(20, dtype="float32").reshape(5, 4)
+        expected_dyn = np.zeros_like(x5_np)
+        expected_dyn[1:3, :] = 5.0
+
+        for backend in self._pir_backends():
+            sfn_range = paddle.jit.to_static(
+                fn_range,
+                input_spec=[InputSpec([-1, 4], "float32")],
+                backend=backend,
+                full_graph=True,
+            )
+            x1 = paddle.to_tensor(x1_np, stop_gradient=False)
+            sfn_range(x1).backward()
+            self.assertNotIn(
+                "pd_op.slice_grad", self._get_train_op_names(sfn_range)
+            )
+            np.testing.assert_allclose(x1.grad.numpy(), expected1)
+
+        sfn_dec = paddle.jit.to_static(
+            fn_dec,
+            input_spec=[InputSpec([-1, -1, 4], "float32")],
+            backend=None,
+            full_graph=True,
+        )
+        x2 = paddle.to_tensor(x2_np, stop_gradient=False)
+        sfn_dec(x2).backward()
+        self.assertNotIn("pd_op.slice_grad", self._get_train_op_names(sfn_dec))
+        np.testing.assert_allclose(x2.grad.numpy(), expected2)
+
+        sfn_4d = paddle.jit.to_static(
+            fn_4d,
+            input_spec=[InputSpec([-1, 4, -1, 5], "float32")],
+            backend=None,
+            full_graph=True,
+        )
+        x4 = paddle.to_tensor(x4_np, stop_gradient=False)
+        sfn_4d(x4).backward()
+        self.assertNotIn("pd_op.slice_grad", self._get_train_op_names(sfn_4d))
+        np.testing.assert_allclose(x4.grad.numpy(), expected4)
+
+        sfn_empty = paddle.jit.to_static(
+            fn_empty,
+            input_spec=[InputSpec([-1, 4], "float32")],
+            backend=None,
+            full_graph=True,
+        )
+        xe = paddle.to_tensor(x5_np, stop_gradient=False)
+        sfn_empty(xe).backward()
+        self.assertNotIn(
+            "pd_op.slice_grad", self._get_train_op_names(sfn_empty)
+        )
+        np.testing.assert_allclose(xe.grad.numpy(), np.zeros_like(x5_np))
+
+        sfn_full = paddle.jit.to_static(
+            fn_full,
+            input_spec=[InputSpec([-1, 4], "float32")],
+            backend=None,
+            full_graph=True,
+        )
+        xf = paddle.to_tensor(x5_np, stop_gradient=False)
+        sfn_full(xf).backward()
+        self.assertNotIn("pd_op.slice_grad", self._get_train_op_names(sfn_full))
+        np.testing.assert_allclose(xf.grad.numpy(), np.full_like(x5_np, 3.0))
+
+        sfn_dyn_axis = paddle.jit.to_static(
+            fn_dyn_axis,
+            input_spec=[InputSpec([-1, 4], "float32")],
+            backend=None,
+            full_graph=True,
+        )
+        xd = paddle.to_tensor(x5_np, stop_gradient=False)
+        sfn_dyn_axis(xd).backward()
+        self.assertEqual(list(xd.grad.shape), [5, 4])
+        np.testing.assert_allclose(xd.grad.numpy(), expected_dyn)
 
 
 if __name__ == '__main__':

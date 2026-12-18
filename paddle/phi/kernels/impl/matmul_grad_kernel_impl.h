@@ -294,7 +294,10 @@ void MatmulGradKernel(const Context& dev_ctx,
     Full<T, Context>(dev_ctx, x.dims(), 0, dx);
     return;
   }
-  if (!transpose_x && transpose_y && y.dims().size() < 2) {
+  if (transpose_x && x.dims().size() < 2) {
+    transpose_x = false;
+  }
+  if (transpose_y && y.dims().size() < 2) {
     transpose_y = false;
   }
   // get dims
@@ -850,6 +853,13 @@ void MatmulDoubleGradKernel(const Context& dev_ctx,
   int x_ndim = x_dims.size();
   int y_ndim = y_dims.size();
   int ndim = dout_dims.size();
+
+  if (transpose_x && x_ndim < 2) {
+    transpose_x = false;
+  }
+  if (transpose_y && y_ndim < 2) {
+    transpose_y = false;
+  }
 
   // Case1 : x's or y's dim = 1
   if (x_ndim == 1 && y_ndim == 1) {
